@@ -127,6 +127,24 @@ class EmbeddingRunRepository:
         row = (await self._session.execute(statement)).one_or_none()
         return _to_run_state(row) if row is not None else None
 
+    async def find_latest_run(
+        self,
+        *,
+        ingestion_item_id: uuid.UUID,
+        embedding_model_id: uuid.UUID,
+    ) -> EmbeddingRunState | None:
+        statement = (
+            select(*_run_columns())
+            .where(
+                EmbeddingRun.ingestion_item_id == ingestion_item_id,
+                EmbeddingRun.embedding_model_id == embedding_model_id,
+            )
+            .order_by(EmbeddingRun.created_at.desc())
+            .limit(1)
+        )
+        row = (await self._session.execute(statement)).one_or_none()
+        return _to_run_state(row) if row is not None else None
+
     async def find_stale_pending_runs(
         self,
         *,

@@ -214,6 +214,13 @@ class IngestionLifecycleService:
             )
             if rowcount != 1:
                 return False
+            if chunks:
+                await uow.outbox.enqueue(
+                    job_id=uuid.uuid4(),
+                    job_type=JobType.EMBED_INGESTION_ITEM,
+                    aggregate_id=item_id,
+                    payload={"ingestion_item_id": str(item_id)},
+                )
             await uow.commit()
             return True
 

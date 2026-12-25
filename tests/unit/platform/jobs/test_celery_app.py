@@ -1,4 +1,6 @@
+from atlasrag.contracts.types.jobs import JobType
 from atlasrag.platform.jobs.celery_app import create_celery_app
+from atlasrag.platform.jobs.config import TASK_BY_JOB_TYPE
 from atlasrag.platform.jobs.constants import (
     EMBEDDING_QUEUE,
     INGESTION_QUEUE,
@@ -7,6 +9,7 @@ from atlasrag.platform.jobs.constants import (
     PROCESS_INGESTION_TASK,
     PUBLISH_OUTBOX_TASK,
     RECOVER_EMBEDDING_TASK,
+    START_EMBEDDING_TASK,
 )
 
 
@@ -26,7 +29,14 @@ def test_celery_app_routes_stable_tasks_to_their_configured_queues() -> None:
     assert app.conf.task_routes == {
         PROCESS_INGESTION_TASK: {"queue": INGESTION_QUEUE},
         PROCESS_EMBEDDING_TASK: {"queue": EMBEDDING_QUEUE},
+        START_EMBEDDING_TASK: {"queue": EMBEDDING_QUEUE},
         PUBLISH_OUTBOX_TASK: {"queue": MAINTENANCE_QUEUE},
         RECOVER_EMBEDDING_TASK: {"queue": MAINTENANCE_QUEUE},
         "atlasrag.maintenance.*": {"queue": MAINTENANCE_QUEUE},
     }
+    assert app.conf.beat_schedule["publish-outbox"] == {
+        "task": PUBLISH_OUTBOX_TASK,
+        "schedule": 5,
+        "options": {"expires": 5},
+    }
+    assert TASK_BY_JOB_TYPE[JobType.EMBED_INGESTION_ITEM.value] == START_EMBEDDING_TASK

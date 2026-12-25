@@ -80,6 +80,14 @@ class EmbeddingRunRepository(Protocol):
     ) -> EmbeddingRunState | None:
         ...
 
+    async def find_latest_run(
+        self,
+        *,
+        ingestion_item_id: UUID,
+        embedding_model_id: UUID,
+    ) -> EmbeddingRunState | None:
+        ...
+
     async def find_stale_pending_runs(
         self,
         *,

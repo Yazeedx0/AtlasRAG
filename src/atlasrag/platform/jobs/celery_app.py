@@ -9,6 +9,7 @@ from atlasrag.platform.jobs.constants import (
     PROCESS_INGESTION_TASK,
     PUBLISH_OUTBOX_TASK,
     RECOVER_EMBEDDING_TASK,
+    START_EMBEDDING_TASK,
 )
 
 celery_app = Celery(
@@ -37,6 +38,7 @@ def create_celery_app(
     embedding_pending_recovery_age_seconds: int = 60,
     embedding_recovery_batch_size: int = 100,
     embedding_recovery_interval_seconds: int = 30,
+    outbox_publish_interval_seconds: int = 5,
 ) -> Celery:
     celery_app.conf.update(
         broker_url=broker_url,
@@ -68,11 +70,17 @@ def create_celery_app(
         task_routes={
             PROCESS_INGESTION_TASK: {"queue": INGESTION_QUEUE},
             PROCESS_EMBEDDING_TASK: {"queue": EMBEDDING_QUEUE},
+            START_EMBEDDING_TASK: {"queue": EMBEDDING_QUEUE},
             PUBLISH_OUTBOX_TASK: {"queue": MAINTENANCE_QUEUE},
             RECOVER_EMBEDDING_TASK: {"queue": MAINTENANCE_QUEUE},
             "atlasrag.maintenance.*": {"queue": MAINTENANCE_QUEUE},
         },
         beat_schedule={
+            "publish-outbox": {
+                "task": PUBLISH_OUTBOX_TASK,
+                "schedule": outbox_publish_interval_seconds,
+                "options": {"expires": outbox_publish_interval_seconds},
+            },
             "recover-embedding-runs": {
                 "task": RECOVER_EMBEDDING_TASK,
                 "schedule": embedding_recovery_interval_seconds,

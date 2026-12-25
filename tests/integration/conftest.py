@@ -25,6 +25,7 @@ from atlasrag.modules.ingestion import models as _ingestion_models  # noqa: F401
 from atlasrag.modules.knowledge import models as _knowledge_models  # noqa: F401
 from atlasrag.platform.database import Base
 from atlasrag.platform.jobs import models as _job_models  # noqa: F401
+from atlasrag.platform.jobs.celery_app import celery_app
 from atlasrag.platform.storage import MinioObjectStorage
 
 _POSTGRES_IMAGE = "pgvector/pgvector:0.8.6-pg17-trixie"
@@ -51,6 +52,12 @@ def _asyncpg_url(url: str) -> str:
     if url.startswith("postgresql+psycopg2://"):
         return "postgresql+asyncpg://" + url.removeprefix("postgresql+psycopg2://")
     return "postgresql+asyncpg://" + url.removeprefix("postgresql://")
+
+
+@pytest.fixture(autouse=True)
+def restore_celery_queues() -> Iterator[None]:
+    yield
+    celery_app.__dict__.pop("amqp", None)
 
 
 @pytest.fixture(scope="session")

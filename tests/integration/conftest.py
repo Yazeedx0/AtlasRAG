@@ -13,7 +13,9 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from docker.errors import DockerException
 from testcontainers.core.container import DockerContainer
+from testcontainers.core.docker_client import DockerClient
 from testcontainers.core.wait_strategies import HttpWaitStrategy
 from testcontainers.postgres import PostgresContainer
 
@@ -52,18 +54,27 @@ def _asyncpg_url(url: str) -> str:
 
 
 @pytest.fixture(scope="session")
-def postgres_url() -> Iterator[str]:
+def docker() -> None:
+    try:
+        DockerClient().client.ping()
+    except DockerException as error:
+        pytest.skip(f"Docker is unavailable: {error}")
+
+
+@pytest.fixture(scope="session")
+def postgres_url(request: pytest.FixtureRequest) -> Iterator[str]:
     configured_url = os.getenv("ATLAS_TEST_DATABASE_URL")
     if configured_url is not None:
         yield _asyncpg_url(configured_url)
         return
 
+    request.getfixturevalue("docker")
     with PostgresContainer(_POSTGRES_IMAGE) as postgres:
         yield _asyncpg_url(postgres.get_connection_url())
 
 
 @pytest.fixture(scope="session")
-def minio_test_config() -> Iterator[MinioTestConfig]:
+def minio_test_config(docker: None) -> Iterator[MinioTestConfig]:
     container = (
         DockerContainer(_MINIO_IMAGE)
         .with_exposed_ports(_MINIO_PORT)

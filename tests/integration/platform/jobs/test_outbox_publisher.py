@@ -41,7 +41,7 @@ class CrashingAfterDispatchPublisher(OutboxPublisher):
 
 
 @pytest.fixture
-def redis_broker_url() -> Iterator[str]:
+def redis_broker_url(docker: None) -> Iterator[str]:
     with RedisContainer("redis:7-alpine") as redis:
         host = redis.get_container_host_ip()
         port = redis.get_exposed_port(redis.port)

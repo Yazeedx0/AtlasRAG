@@ -41,6 +41,10 @@ dependencies = [
     "python-multipart>=0.0.32",
     "google-genai==2.21.0",
     "celery[redis]==5.6.3",
+    # tests
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "testcontainers[postgres,redis]>=4.9",
 ]
 
 [project.optional-dependencies]

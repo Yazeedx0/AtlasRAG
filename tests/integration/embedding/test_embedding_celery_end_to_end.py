@@ -37,7 +37,8 @@ COMPLETION_TIMEOUT_SECONDS = 60
 
 
 class RecordedProvider:
-    def __init__(self) -> None:
+    def __init__(self, dimension: int = DIMENSION) -> None:
+        self.dimension = dimension
         self.batch_sizes: list[int] = []
 
     async def embed(self, *, request: EmbeddingBatchRequest) -> EmbeddingBatchResult:
@@ -46,7 +47,7 @@ class RecordedProvider:
             vectors=tuple(
                 EmbeddingVector(
                     index=item.index,
-                    values=tuple(float(item.index) for _ in range(DIMENSION)),
+                    values=tuple(float(item.index) for _ in range(self.dimension)),
                 )
                 for item in reversed(request.inputs)
             ),

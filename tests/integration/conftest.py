@@ -6,6 +6,7 @@ from uuid import uuid4
 import aioboto3
 import pytest
 import pytest_asyncio
+from docker.errors import DockerException
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -13,7 +14,6 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from docker.errors import DockerException
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.docker_client import DockerClient
 from testcontainers.core.wait_strategies import HttpWaitStrategy
@@ -25,6 +25,7 @@ from atlasrag.modules.ingestion import models as _ingestion_models  # noqa: F401
 from atlasrag.modules.knowledge import models as _knowledge_models  # noqa: F401
 from atlasrag.platform.database import Base
 from atlasrag.platform.jobs import models as _job_models  # noqa: F401
+from atlasrag.platform.jobs.celery_app import celery_app
 from atlasrag.platform.storage import MinioObjectStorage
 
 _POSTGRES_IMAGE = "pgvector/pgvector:0.8.6-pg17-trixie"
@@ -51,6 +52,13 @@ def _asyncpg_url(url: str) -> str:
     if url.startswith("postgresql+psycopg2://"):
         return "postgresql+asyncpg://" + url.removeprefix("postgresql+psycopg2://")
     return "postgresql+asyncpg://" + url.removeprefix("postgresql://")
+
+
+@pytest.fixture(autouse=True)
+def reset_shared_celery_app() -> Iterator[None]:
+    yield
+    celery_app.__dict__.pop("amqp", None)
+    celery_app._pool = None
 
 
 @pytest.fixture(scope="session")

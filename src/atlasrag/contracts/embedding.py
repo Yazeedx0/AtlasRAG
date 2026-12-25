@@ -80,6 +80,22 @@ class EmbeddingRunRepository(Protocol):
     ) -> EmbeddingRunState | None:
         ...
 
+    async def find_latest_run(
+        self,
+        *,
+        ingestion_item_id: UUID,
+        embedding_model_id: UUID,
+    ) -> EmbeddingRunState | None:
+        ...
+
+    async def find_items_without_run(
+        self,
+        *,
+        published_before: datetime,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        ...
+
     async def find_stale_pending_runs(
         self,
         *,
@@ -173,7 +189,12 @@ class ChunkEmbeddingRepository(Protocol):
 
 
 class EmbeddingChunkSourceRepository(Protocol):
-    async def is_item_embeddable(self, *, ingestion_item_id: UUID) -> bool:
+    async def is_item_embeddable(
+        self,
+        *,
+        ingestion_item_id: UUID,
+        for_update: bool = False,
+    ) -> bool:
         ...
 
     async def list_chunks(self, *, ingestion_item_id: UUID) -> tuple[EmbeddableChunk, ...]:

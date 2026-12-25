@@ -12,12 +12,16 @@ class EmbeddableChunkRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def is_item_embeddable(self, *, ingestion_item_id: UUID) -> bool:
-        status = (
-            await self._session.execute(
-                select(IngestionItem.status).where(IngestionItem.id == ingestion_item_id)
-            )
-        ).scalar_one_or_none()
+    async def is_item_embeddable(
+        self,
+        *,
+        ingestion_item_id: UUID,
+        for_update: bool = False,
+    ) -> bool:
+        statement = select(IngestionItem.status).where(IngestionItem.id == ingestion_item_id)
+        if for_update:
+            statement = statement.with_for_update()
+        status = (await self._session.execute(statement)).scalar_one_or_none()
         return status is IngestionStatus.COMPLETED
 
     async def list_chunks(self, *, ingestion_item_id: UUID) -> tuple[EmbeddableChunk, ...]:

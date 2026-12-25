@@ -6,6 +6,7 @@ from enum import StrEnum
 
 class JobType(StrEnum):
     PROCESS_INGESTION_ITEM = "ingestion.process"
+    EMBED_INGESTION_ITEM = "embedding.start"
 
 
 @dataclass(frozen=True, slots=True)

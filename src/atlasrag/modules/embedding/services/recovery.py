@@ -8,6 +8,7 @@ from atlasrag.contracts.embedding import EmbeddingRunDispatcher, EmbeddingUnitOf
 from atlasrag.contracts.types.embedding import EmbeddingRunState
 
 from .embedding_lifecycle import EmbeddingLifecycleService
+from .embedding_start import EmbeddingStartService
 
 logger = structlog.get_logger(__name__)
 
@@ -18,6 +19,8 @@ class EmbeddingRecoveryReport:
     redispatched_expired: int
     failed_exhausted: int
     dispatch_failures: int
+    started_missing: int
+    start_failures: int
 
 
 class EmbeddingRecoveryService:
@@ -29,6 +32,7 @@ class EmbeddingRecoveryService:
         uow_factory: Callable[[], EmbeddingUnitOfWork],
         lifecycle: EmbeddingLifecycleService,
         dispatcher: EmbeddingRunDispatcher,
+        starter: EmbeddingStartService,
         pending_age: timedelta,
         batch_size: int,
         clock: Callable[[], datetime],
@@ -40,6 +44,7 @@ class EmbeddingRecoveryService:
         self._uow_factory = uow_factory
         self._lifecycle = lifecycle
         self._dispatcher = dispatcher
+        self._starter = starter
         self._pending_age = pending_age
         self._batch_size = batch_size
         self._clock = clock
@@ -50,12 +55,37 @@ class EmbeddingRecoveryService:
         expired = await self._expired_runs()
         pending_sent, pending_failures = await self._dispatch(runs=pending, source="pending")
         expired_sent, expired_failures = await self._dispatch(runs=expired, source="expired")
+        started, start_failures = await self._start_missing()
         return EmbeddingRecoveryReport(
             redispatched_pending=pending_sent,
             redispatched_expired=expired_sent,
             failed_exhausted=failed_exhausted,
             dispatch_failures=pending_failures + expired_failures,
+            started_missing=started,
+            start_failures=start_failures,
         )
+
+    async def _start_missing(self) -> tuple[int, int]:
+        async with self._uow_factory() as uow:
+            item_ids = await uow.runs.find_items_without_run(
+                published_before=self._clock() - self._pending_age,
+                limit=self._batch_size,
+            )
+        started = 0
+        failures = 0
+        for item_id in item_ids:
+            try:
+                run_id = await self._starter.start_for_item(ingestion_item_id=item_id)
+            except Exception as error:
+                failures += 1
+                logger.warning(
+                    "embedding_recovery_start_failed",
+                    ingestion_item_id=str(item_id),
+                    error_type=type(error).__name__,
+                )
+            else:
+                started += run_id is not None
+        return started, failures
 
     async def _stale_pending_runs(self) -> tuple[EmbeddingRunState, ...]:
         async with self._uow_factory() as uow:

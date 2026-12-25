@@ -100,6 +100,7 @@ class Settings(BaseSettings):
     CELERY_BROKER_URL: str = Field(default="redis://localhost:6379/0", min_length=1)
     OUTBOX_PUBLISH_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
     OUTBOX_PUBLISH_LEASE_SECONDS: int = Field(default=60, ge=1)
+    OUTBOX_PUBLISH_INTERVAL_SECONDS: int = Field(default=5, ge=1)
     INGESTION_LEASE_SECONDS: int = Field(gt=0)
     INGESTION_HEARTBEAT_SECONDS: int = Field(gt=0)
     INGESTION_MAX_ATTEMPTS: int = Field(default=3, ge=1)

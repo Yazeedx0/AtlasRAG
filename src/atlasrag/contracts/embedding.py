@@ -189,7 +189,12 @@ class ChunkEmbeddingRepository(Protocol):
 
 
 class EmbeddingChunkSourceRepository(Protocol):
-    async def is_item_embeddable(self, *, ingestion_item_id: UUID) -> bool:
+    async def is_item_embeddable(
+        self,
+        *,
+        ingestion_item_id: UUID,
+        for_update: bool = False,
+    ) -> bool:
         ...
 
     async def list_chunks(self, *, ingestion_item_id: UUID) -> tuple[EmbeddableChunk, ...]:

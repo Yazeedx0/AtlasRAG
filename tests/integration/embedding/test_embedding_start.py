@@ -9,7 +9,10 @@ from celery.contrib.testing.worker import start_worker
 from atlasrag.bootstrap.core.config import get_settings
 from atlasrag.contracts.embedding import EmbeddingUnitOfWork
 from atlasrag.contracts.types.jobs import ClaimedOutboxJob, JobType
-from atlasrag.modules.embedding.repositories import make_embedding_unit_of_work_factory
+from atlasrag.modules.embedding.repositories import (
+    EmbeddingRunRepository,
+    make_embedding_unit_of_work_factory,
+)
 from atlasrag.modules.embedding.services import EmbeddingRecoveryService, EmbeddingStartService
 from atlasrag.modules.ingestion.repositories import EmbeddableChunkRepository
 from atlasrag.platform.jobs.celery_app import create_celery_app
@@ -19,6 +22,7 @@ from atlasrag.platform.jobs.tasks import embedding as embedding_task
 
 from .conftest import (
     EmbeddingWorld,
+    SeededItem,
     SeedItem,
     default_model_identity,
     embedding_run_configuration,
@@ -58,7 +62,6 @@ def make_recovery(world: EmbeddingWorld) -> EmbeddingRecoveryService:
 
 def make_start_service(world: EmbeddingWorld) -> EmbeddingStartService:
     return EmbeddingStartService(
-        make_uow_factory(world),
         registry=world.registry,
         lifecycle=world.embedding,
         identity=default_model_identity(),
@@ -89,6 +92,31 @@ async def complete_item(
         observed_file_hash="a" * 64,
         execution_metadata={},
     )
+
+
+async def finish_run(
+    world: EmbeddingWorld, run_id: UUID, *, seeded: SeededItem, status: str
+) -> None:
+    if status == "pending":
+        return None
+    claim = await world.embedding.claim(run_id=run_id)
+    if status == "failed":
+        await world.embedding.mark_failed(
+            run_id=run_id, attempt_number=claim.attempt_number, error_code="x"
+        )
+    if status == "completed":
+        run = await world.embedding.find_run(run_id=run_id)
+        await world.embedding.persist_vectors_and_mark_completed(
+            run_id=run_id,
+            attempt_number=claim.attempt_number,
+            ingestion_item_id=seeded.ingestion_item_id,
+            embedding_model_id=run.embedding_model_id,
+            dimension=default_model_identity().dimension,
+            expected_chunk_ids=seeded.chunk_ids,
+            vectors=vectors_for(seeded.chunk_ids),
+            execution_metadata={},
+        )
+    return None
 
 
 async def test_completion_enqueues_exactly_one_embedding_job(
@@ -161,29 +189,52 @@ async def test_repeated_start_creates_no_second_run(
     seeded = await seed_realtime_completed_item()
     service = make_start_service(world)
     run_id = await service.start_for_item(ingestion_item_id=seeded.ingestion_item_id)
-    if status != "pending":
-        claim = await world.embedding.claim(run_id=run_id)
-    if status == "failed":
-        await world.embedding.mark_failed(
-            run_id=run_id, attempt_number=claim.attempt_number, error_code="x"
-        )
-    if status == "completed":
-        run = await world.embedding.find_run(run_id=run_id)
-        await world.embedding.persist_vectors_and_mark_completed(
-            run_id=run_id,
-            attempt_number=claim.attempt_number,
-            ingestion_item_id=seeded.ingestion_item_id,
-            embedding_model_id=run.embedding_model_id,
-            dimension=default_model_identity().dimension,
-            expected_chunk_ids=seeded.chunk_ids,
-            vectors=vectors_for(seeded.chunk_ids),
-            execution_metadata={},
-        )
+    await finish_run(world, run_id, seeded=seeded, status=status)
 
     repeated = await service.start_for_item(ingestion_item_id=seeded.ingestion_item_id)
 
     assert (await world.embedding.find_run(run_id=run_id)).status.value == status
     assert repeated is None
+    assert world.dispatcher.dispatched == [run_id]
+
+
+@pytest.mark.parametrize("status", ["pending", "completed", "failed"])
+async def test_overlapping_start_waits_and_creates_no_second_run(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    world = realtime_embedding_world
+    seeded = await seed_realtime_completed_item()
+    service = make_start_service(world)
+    await world.registry.register(identity=default_model_identity())
+    first_inside, release_first, first_finished = (asyncio.Event() for _ in range(3))
+    add_run = EmbeddingRunRepository.add_run
+
+    async def paused_add_run(self: EmbeddingRunRepository, **values: object) -> None:
+        if not first_inside.is_set():
+            first_inside.set()
+            await release_first.wait()
+        else:
+            await first_finished.wait()
+        await add_run(self, **values)
+
+    monkeypatch.setattr(EmbeddingRunRepository, "add_run", paused_add_run)
+    first = asyncio.create_task(
+        service.start_for_item(ingestion_item_id=seeded.ingestion_item_id)
+    )
+    await first_inside.wait()
+    second = asyncio.create_task(
+        service.start_for_item(ingestion_item_id=seeded.ingestion_item_id)
+    )
+    await asyncio.sleep(0.5)
+    release_first.set()
+    run_id = await first
+    await finish_run(world, run_id, seeded=seeded, status=status)
+    first_finished.set()
+
+    assert await second is None
     assert world.dispatcher.dispatched == [run_id]
 
 

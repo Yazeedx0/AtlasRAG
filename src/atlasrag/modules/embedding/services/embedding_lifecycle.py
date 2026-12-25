@@ -51,7 +51,6 @@ class EmbeddingLifecycleService:
         configuration: dict[str, object],
         created_by_principal_id: uuid.UUID | None = None,
     ) -> uuid.UUID:
-        run_id = uuid.uuid4()
         async with self._uow_factory() as uow:
             if not await uow.chunks.is_item_embeddable(ingestion_item_id=ingestion_item_id):
                 raise IngestionItemNotEmbeddable(reason=INGESTION_ITEM_NOT_COMPLETED)
@@ -66,13 +65,44 @@ class EmbeddingLifecycleService:
                     embedding_model_id=str(embedding_model_id),
                 )
 
-            await uow.runs.add_run(
-                run_id=run_id,
+            run_id = await self._add_run(
+                uow,
                 ingestion_item_id=ingestion_item_id,
                 embedding_model_id=embedding_model_id,
                 configuration=configuration,
-                configuration_hash=canonical_configuration_hash(configuration),
                 created_by_principal_id=created_by_principal_id,
+            )
+            await uow.commit()
+        await self._dispatch_best_effort(embedding_run_id=run_id, reason="created")
+        return run_id
+
+    async def create_run_if_absent(
+        self,
+        *,
+        ingestion_item_id: uuid.UUID,
+        embedding_model_id: uuid.UUID,
+        configuration: dict[str, object],
+    ) -> uuid.UUID | None:
+        async with self._uow_factory() as uow:
+            if not await uow.chunks.is_item_embeddable(
+                ingestion_item_id=ingestion_item_id,
+                for_update=True,
+            ):
+                raise IngestionItemNotEmbeddable(reason=INGESTION_ITEM_NOT_COMPLETED)
+
+            existing = await uow.runs.find_latest_run(
+                ingestion_item_id=ingestion_item_id,
+                embedding_model_id=embedding_model_id,
+            )
+            if existing is not None:
+                return None
+
+            run_id = await self._add_run(
+                uow,
+                ingestion_item_id=ingestion_item_id,
+                embedding_model_id=embedding_model_id,
+                configuration=configuration,
+                created_by_principal_id=None,
             )
             await uow.commit()
         await self._dispatch_best_effort(embedding_run_id=run_id, reason="created")
@@ -229,6 +259,26 @@ class EmbeddingLifecycleService:
             if count > 0:
                 await uow.commit()
             return count
+
+    async def _add_run(
+        self,
+        uow: EmbeddingUnitOfWork,
+        *,
+        ingestion_item_id: uuid.UUID,
+        embedding_model_id: uuid.UUID,
+        configuration: dict[str, object],
+        created_by_principal_id: uuid.UUID | None,
+    ) -> uuid.UUID:
+        run_id = uuid.uuid4()
+        await uow.runs.add_run(
+            run_id=run_id,
+            ingestion_item_id=ingestion_item_id,
+            embedding_model_id=embedding_model_id,
+            configuration=configuration,
+            configuration_hash=canonical_configuration_hash(configuration),
+            created_by_principal_id=created_by_principal_id,
+        )
+        return run_id
 
     async def _dispatch_best_effort(self, *, embedding_run_id: uuid.UUID, reason: str) -> None:
         try:

@@ -152,7 +152,6 @@ def _make_start_service(
         max_provider_attempts=settings.EMBEDDING_MAX_PROVIDER_ATTEMPTS,
     )
     return EmbeddingStartService(
-        uow_factory,
         registry=EmbeddingModelRegistryService(uow_factory),
         lifecycle=EmbeddingLifecycleService(
             uow_factory,

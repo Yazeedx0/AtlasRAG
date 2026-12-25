@@ -8,7 +8,7 @@ from celery.contrib.testing.worker import start_worker
 from atlasrag.bootstrap.core.config import get_settings
 from atlasrag.contracts.types.jobs import ClaimedOutboxJob, JobType
 from atlasrag.modules.embedding.repositories import make_embedding_unit_of_work_factory
-from atlasrag.modules.embedding.services import EmbeddingStartService
+from atlasrag.modules.embedding.services import EmbeddingRecoveryService, EmbeddingStartService
 from atlasrag.modules.ingestion.repositories import EmbeddableChunkRepository
 from atlasrag.platform.jobs.celery_app import create_celery_app
 from atlasrag.platform.jobs.constants import PUBLISH_OUTBOX_TASK
@@ -34,6 +34,20 @@ from .test_embedding_celery_end_to_end import (
 pytestmark = pytest.mark.integration
 
 __all__ = ["redis_broker_url", "worker_runtime"]
+
+
+def make_recovery(world: EmbeddingWorld) -> EmbeddingRecoveryService:
+    return EmbeddingRecoveryService(
+        uow_factory=make_embedding_unit_of_work_factory(
+            world.session_factory, chunk_source_factory=EmbeddableChunkRepository
+        ),
+        lifecycle=world.embedding,
+        dispatcher=world.dispatcher,
+        starter=make_start_service(world),
+        pending_age=timedelta(seconds=30),
+        batch_size=10,
+        clock=world.clock,
+    )
 
 
 def make_start_service(world: EmbeddingWorld) -> EmbeddingStartService:
@@ -237,6 +251,89 @@ async def test_completed_ingestion_is_published_and_embedded(
     rows = await stored_embeddings(world, model_id)
     assert {row.chunk_id for row in rows} == set(seeded.chunk_ids)
     assert all(row.embedding_run_id == run_id for row in rows)
+
+
+async def publish_jobs(world: EmbeddingWorld, *, age_seconds: int = 31) -> None:
+    now = datetime.now(UTC)
+    async with world.session_factory() as session:
+        outbox = OutboxRepository(session)
+        for job in await outbox.claim_unpublished_batch(
+            limit=100, now=now, lease_expires_at=now + timedelta(minutes=1)
+        ):
+            await outbox.mark_published(
+                job_id=job.id,
+                attempt_number=job.attempt_number,
+                published_at=now - timedelta(seconds=age_seconds),
+            )
+        await session.commit()
+
+
+async def test_lost_start_message_is_recovered_to_exactly_one_run(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+) -> None:
+    world = realtime_embedding_world
+    seeded = await seed_realtime_completed_item()
+    await publish_jobs(world)
+    recovery = make_recovery(world)
+
+    first = await recovery.recover()
+    second = await recovery.recover()
+    late = await make_start_service(world).start_for_item(
+        ingestion_item_id=seeded.ingestion_item_id
+    )
+
+    assert (first.started_missing, second.started_missing, late) == (1, 0, None)
+    assert len(world.dispatcher.dispatched) == 1
+
+
+async def test_recovery_leaves_recent_unjobbed_and_failed_items_alone(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+) -> None:
+    world = realtime_embedding_world
+    failed = await seed_realtime_completed_item()
+    run_id = await make_start_service(world).start_for_item(
+        ingestion_item_id=failed.ingestion_item_id
+    )
+    claim = await world.embedding.claim(run_id=run_id)
+    await world.embedding.mark_failed(
+        run_id=run_id, attempt_number=claim.attempt_number, error_code="x"
+    )
+    await publish_jobs(world)
+    await seed_realtime_completed_item(chunk_count=0)
+    await seed_realtime_completed_item()
+    await publish_jobs(world, age_seconds=0)
+
+    report = await make_recovery(world).recover()
+
+    assert (report.started_missing, report.start_failures) == (0, 0)
+    assert world.dispatcher.dispatched == [run_id]
+
+
+async def test_one_failing_item_does_not_block_the_next(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = realtime_embedding_world
+    broken = (await seed_realtime_completed_item()).ingestion_item_id
+    await seed_realtime_completed_item()
+    await publish_jobs(world)
+    start = EmbeddingStartService.start_for_item
+
+    async def fail_first(
+        self: EmbeddingStartService, *, ingestion_item_id: UUID
+    ) -> UUID | None:
+        if ingestion_item_id == broken:
+            raise RuntimeError("boom")
+        return await start(self, ingestion_item_id=ingestion_item_id)
+
+    monkeypatch.setattr(EmbeddingStartService, "start_for_item", fail_first)
+
+    report = await make_recovery(world).recover()
+
+    assert (report.started_missing, report.start_failures) == (1, 1)
 
 
 async def wait_for_run(world: EmbeddingWorld, item_id: UUID, model_id: UUID) -> UUID:

@@ -14,6 +14,7 @@ from .conftest import (
     default_model_identity,
     embedding_run_configuration,
 )
+from .test_embedding_start import make_start_service
 
 pytestmark = pytest.mark.integration
 
@@ -28,6 +29,7 @@ def make_recovery(world) -> EmbeddingRecoveryService:
         uow_factory=uow_factory,
         lifecycle=world.embedding,
         dispatcher=world.dispatcher,
+        starter=make_start_service(world),
         pending_age=timedelta(seconds=30),
         batch_size=10,
         clock=world.clock,

@@ -2,7 +2,7 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime
 
-from sqlalchemy import and_, func, insert, or_, select, update
+from sqlalchemy import and_, exists, func, insert, or_, select, update
 from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
@@ -12,7 +12,9 @@ from atlasrag.contracts.types.embedding import (
     EmbeddingRunState,
     EmbeddingStatus,
 )
+from atlasrag.contracts.types.jobs import JobType
 from atlasrag.modules.embedding.models import EmbeddingRun
+from atlasrag.platform.jobs.models import JobOutbox
 
 MAX_ATTEMPTS_EXCEEDED = "max_attempts_exceeded"
 
@@ -144,6 +146,24 @@ class EmbeddingRunRepository:
         )
         row = (await self._session.execute(statement)).one_or_none()
         return _to_run_state(row) if row is not None else None
+
+    async def find_items_missing_run(
+        self,
+        *,
+        published_before: datetime,
+        limit: int,
+    ) -> tuple[uuid.UUID, ...]:
+        statement = (
+            select(JobOutbox.aggregate_id)
+            .where(
+                JobOutbox.job_type == JobType.EMBED_INGESTION_ITEM.value,
+                JobOutbox.published_at <= published_before,
+                ~exists().where(EmbeddingRun.ingestion_item_id == JobOutbox.aggregate_id),
+            )
+            .order_by(JobOutbox.published_at)
+            .limit(limit)
+        )
+        return tuple((await self._session.execute(statement)).scalars())
 
     async def find_stale_pending_runs(
         self,

@@ -88,6 +88,14 @@ class EmbeddingRunRepository(Protocol):
     ) -> EmbeddingRunState | None:
         ...
 
+    async def find_items_without_run(
+        self,
+        *,
+        published_before: datetime,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        ...
+
     async def find_stale_pending_runs(
         self,
         *,

@@ -6,6 +6,7 @@ from uuid import uuid4
 import aioboto3
 import pytest
 import pytest_asyncio
+from docker.errors import DockerException
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -13,7 +14,6 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from docker.errors import DockerException
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.docker_client import DockerClient
 from testcontainers.core.wait_strategies import HttpWaitStrategy
@@ -55,9 +55,10 @@ def _asyncpg_url(url: str) -> str:
 
 
 @pytest.fixture(autouse=True)
-def restore_celery_queues() -> Iterator[None]:
+def reset_shared_celery_app() -> Iterator[None]:
     yield
     celery_app.__dict__.pop("amqp", None)
+    celery_app._pool = None
 
 
 @pytest.fixture(scope="session")

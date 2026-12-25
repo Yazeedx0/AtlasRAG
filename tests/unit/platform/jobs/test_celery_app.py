@@ -1,7 +1,6 @@
 from atlasrag.contracts.types.jobs import JobType
 from atlasrag.platform.jobs.celery_app import create_celery_app
 from atlasrag.platform.jobs.config import TASK_BY_JOB_TYPE
-from atlasrag.platform.jobs.tasks.embedding import start_embedding
 from atlasrag.platform.jobs.constants import (
     EMBEDDING_QUEUE,
     INGESTION_QUEUE,
@@ -12,6 +11,7 @@ from atlasrag.platform.jobs.constants import (
     RECOVER_EMBEDDING_TASK,
     START_EMBEDDING_TASK,
 )
+from atlasrag.platform.jobs.tasks.embedding import start_embedding
 
 
 def test_celery_app_routes_stable_tasks_to_their_configured_queues() -> None:

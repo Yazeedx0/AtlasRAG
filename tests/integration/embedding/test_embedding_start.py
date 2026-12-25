@@ -1,0 +1,254 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import pytest
+from celery.contrib.testing.worker import start_worker
+
+from atlasrag.bootstrap.core.config import get_settings
+from atlasrag.contracts.types.jobs import ClaimedOutboxJob, JobType
+from atlasrag.modules.embedding.repositories import make_embedding_unit_of_work_factory
+from atlasrag.modules.embedding.services import EmbeddingStartService
+from atlasrag.modules.ingestion.repositories import EmbeddableChunkRepository
+from atlasrag.platform.jobs.celery_app import create_celery_app
+from atlasrag.platform.jobs.constants import PUBLISH_OUTBOX_TASK
+from atlasrag.platform.jobs.repositories import OutboxRepository
+from atlasrag.platform.jobs.tasks import embedding as embedding_task
+
+from .conftest import (
+    EmbeddingWorld,
+    SeedItem,
+    default_model_identity,
+    embedding_run_configuration,
+    make_chunk_draft,
+    stored_embeddings,
+    vectors_for,
+)
+from .test_embedding_celery_end_to_end import (
+    RecordedProvider,
+    redis_broker_url,
+    wait_for_completion,
+    worker_runtime,
+)
+
+pytestmark = pytest.mark.integration
+
+__all__ = ["redis_broker_url", "worker_runtime"]
+
+
+def make_start_service(world: EmbeddingWorld) -> EmbeddingStartService:
+    return EmbeddingStartService(
+        make_embedding_unit_of_work_factory(
+            world.session_factory, chunk_source_factory=EmbeddableChunkRepository
+        ),
+        registry=world.registry,
+        lifecycle=world.embedding,
+        identity=default_model_identity(),
+        configuration=embedding_run_configuration(),
+    )
+
+
+async def embedding_jobs(world: EmbeddingWorld) -> list[ClaimedOutboxJob]:
+    now = datetime.now(UTC) + timedelta(minutes=1)
+    async with world.session_factory() as session:
+        jobs = await OutboxRepository(session).claim_unpublished_batch(
+            limit=100, now=now, lease_expires_at=now + timedelta(minutes=1)
+        )
+    return [job for job in jobs if job.job_type == JobType.EMBED_INGESTION_ITEM]
+
+
+async def complete_item(
+    world: EmbeddingWorld,
+    item_id: UUID,
+    *,
+    attempt_number: int,
+    chunk_count: int,
+) -> bool:
+    return await world.ingestion.replace_chunks_and_mark_completed(
+        item_id=item_id,
+        attempt_number=attempt_number,
+        chunks=tuple(make_chunk_draft(index) for index in range(chunk_count)),
+        observed_file_hash="a" * 64,
+        execution_metadata={},
+    )
+
+
+async def test_completion_enqueues_exactly_one_embedding_job(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+) -> None:
+    seeded = await seed_realtime_completed_item()
+
+    jobs = await embedding_jobs(realtime_embedding_world)
+
+    assert [(job.aggregate_id, job.payload) for job in jobs] == [
+        (seeded.ingestion_item_id, {"ingestion_item_id": str(seeded.ingestion_item_id)})
+    ]
+
+
+async def test_lost_lease_failure_and_empty_document_enqueue_nothing(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+) -> None:
+    world = realtime_embedding_world
+    seeded = await seed_realtime_completed_item(complete=False)
+    item_id = seeded.ingestion_item_id
+    await world.ingestion.claim(item_id=item_id)
+
+    assert await complete_item(world, item_id, attempt_number=2, chunk_count=3) is False
+    await world.ingestion.schedule_retry(item_id=item_id, attempt_number=1, error_code="x")
+    claim = await world.ingestion.claim(item_id=item_id)
+    await world.ingestion.mark_failed(
+        item_id=item_id, attempt_number=claim.attempt_number, error_code="x"
+    )
+    await seed_realtime_completed_item(chunk_count=0)
+
+    assert await embedding_jobs(world) == []
+
+
+async def test_failed_enqueue_rolls_back_the_completion(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = realtime_embedding_world
+    item_id = (await seed_realtime_completed_item(complete=False)).ingestion_item_id
+    claim = await world.ingestion.claim(item_id=item_id)
+
+    async def fail(self: OutboxRepository, **_: object) -> None:
+        raise RuntimeError("outbox unavailable")
+
+    monkeypatch.setattr(OutboxRepository, "enqueue", fail)
+    with pytest.raises(RuntimeError):
+        await complete_item(
+            world, item_id, attempt_number=claim.attempt_number, chunk_count=3
+        )
+
+    item = await world.ingestion.find_item(item_id=item_id)
+    async with world.session_factory() as session:
+        chunk_ids = await EmbeddableChunkRepository(session).list_chunk_ids(
+            ingestion_item_id=item_id
+        )
+    assert item.status.value != "completed"
+    assert chunk_ids == ()
+
+
+@pytest.mark.parametrize("status", ["pending", "running", "completed", "failed"])
+async def test_repeated_start_creates_no_second_run(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+    status: str,
+) -> None:
+    world = realtime_embedding_world
+    seeded = await seed_realtime_completed_item()
+    service = make_start_service(world)
+    run_id = await service.start_for_item(ingestion_item_id=seeded.ingestion_item_id)
+    if status != "pending":
+        claim = await world.embedding.claim(run_id=run_id)
+    if status == "failed":
+        await world.embedding.mark_failed(
+            run_id=run_id, attempt_number=claim.attempt_number, error_code="x"
+        )
+    if status == "completed":
+        run = await world.embedding.find_run(run_id=run_id)
+        await world.embedding.persist_vectors_and_mark_completed(
+            run_id=run_id,
+            attempt_number=claim.attempt_number,
+            ingestion_item_id=seeded.ingestion_item_id,
+            embedding_model_id=run.embedding_model_id,
+            dimension=default_model_identity().dimension,
+            expected_chunk_ids=seeded.chunk_ids,
+            vectors=vectors_for(seeded.chunk_ids),
+            execution_metadata={},
+        )
+
+    repeated = await service.start_for_item(ingestion_item_id=seeded.ingestion_item_id)
+
+    assert (await world.embedding.find_run(run_id=run_id)).status.value == status
+    assert repeated is None
+    assert world.dispatcher.dispatched == [run_id]
+
+
+@pytest.mark.parametrize("item_count", [1, 2])
+async def test_concurrent_starts_end_with_one_run_per_item(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+    item_count: int,
+) -> None:
+    world = realtime_embedding_world
+    items = [(await seed_realtime_completed_item()).ingestion_item_id for _ in range(item_count)]
+    service = make_start_service(world)
+    calls: list[UUID] = items * (3 - item_count)
+
+    first = await asyncio.gather(
+        *(service.start_for_item(ingestion_item_id=item) for item in calls),
+        return_exceptions=True,
+    )
+    retried = [await service.start_for_item(ingestion_item_id=item) for item in calls]
+
+    run_ids = [result for result in first + retried if isinstance(result, UUID)]
+    assert len(run_ids) == item_count
+    assert world.dispatcher.dispatched == run_ids
+    runs = [await world.embedding.find_run(run_id=run_id) for run_id in run_ids]
+    assert {run.ingestion_item_id for run in runs} == set(items)
+    assert len({run.embedding_model_id for run in runs}) == 1
+
+
+async def test_completed_ingestion_is_published_and_embedded(
+    identity_database,
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+    redis_broker_url: str,
+    worker_runtime: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, _ = identity_database
+    world = realtime_embedding_world
+    dimension = get_settings().EMBEDDING_DIMENSION
+    fake_provider = RecordedProvider(dimension=dimension)
+    monkeypatch.setattr(
+        embedding_task,
+        "create_embedding_provider",
+        lambda settings, **_: fake_provider,
+    )
+    app = create_celery_app(
+        broker_url=redis_broker_url,
+        database_url=engine.url.render_as_string(hide_password=False),
+        database_echo=False,
+        outbox_publish_batch_size=100,
+        outbox_publish_lease_seconds=60,
+    )
+    app.loader.import_default_modules()
+    seeded = await seed_realtime_completed_item()
+    model_id = await world.registry.register(
+        identity=default_model_identity(dimension=dimension)
+    )
+    app.send_task(PUBLISH_OUTBOX_TASK)
+
+    with start_worker(
+        app,
+        pool="solo",
+        queues=["atlasrag.maintenance", "atlasrag.embedding"],
+        perform_ping_check=False,
+    ):
+        run_id = await wait_for_run(world, seeded.ingestion_item_id, model_id)
+        await wait_for_completion(world, run_id)
+
+    rows = await stored_embeddings(world, model_id)
+    assert {row.chunk_id for row in rows} == set(seeded.chunk_ids)
+    assert all(row.embedding_run_id == run_id for row in rows)
+
+
+async def wait_for_run(world: EmbeddingWorld, item_id: UUID, model_id: UUID) -> UUID:
+    uow_factory = make_embedding_unit_of_work_factory(
+        world.session_factory, chunk_source_factory=EmbeddableChunkRepository
+    )
+    async with asyncio.timeout(30):
+        while True:
+            async with uow_factory() as uow:
+                run = await uow.runs.find_latest_run(
+                    ingestion_item_id=item_id, embedding_model_id=model_id
+                )
+            if run is not None:
+                return run.id
+            await asyncio.sleep(0.25)

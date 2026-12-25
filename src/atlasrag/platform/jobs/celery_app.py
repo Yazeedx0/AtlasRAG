@@ -79,7 +79,7 @@ def create_celery_app(
             "publish-outbox": {
                 "task": PUBLISH_OUTBOX_TASK,
                 "schedule": outbox_publish_interval_seconds,
-                "options": {"expires": outbox_publish_interval_seconds},
+                "options": {"expires": max(outbox_publish_interval_seconds, 60)},
             },
             "recover-embedding-runs": {
                 "task": RECOVER_EMBEDDING_TASK,

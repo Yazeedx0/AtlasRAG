@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -6,6 +7,7 @@ import pytest
 from celery.contrib.testing.worker import start_worker
 
 from atlasrag.bootstrap.core.config import get_settings
+from atlasrag.contracts.embedding import EmbeddingUnitOfWork
 from atlasrag.contracts.types.jobs import ClaimedOutboxJob, JobType
 from atlasrag.modules.embedding.repositories import make_embedding_unit_of_work_factory
 from atlasrag.modules.embedding.services import EmbeddingRecoveryService, EmbeddingStartService
@@ -36,11 +38,15 @@ pytestmark = pytest.mark.integration
 __all__ = ["redis_broker_url", "worker_runtime"]
 
 
+def make_uow_factory(world: EmbeddingWorld) -> Callable[[], EmbeddingUnitOfWork]:
+    return make_embedding_unit_of_work_factory(
+        world.session_factory, chunk_source_factory=EmbeddableChunkRepository
+    )
+
+
 def make_recovery(world: EmbeddingWorld) -> EmbeddingRecoveryService:
     return EmbeddingRecoveryService(
-        uow_factory=make_embedding_unit_of_work_factory(
-            world.session_factory, chunk_source_factory=EmbeddableChunkRepository
-        ),
+        uow_factory=make_uow_factory(world),
         lifecycle=world.embedding,
         dispatcher=world.dispatcher,
         starter=make_start_service(world),
@@ -52,9 +58,7 @@ def make_recovery(world: EmbeddingWorld) -> EmbeddingRecoveryService:
 
 def make_start_service(world: EmbeddingWorld) -> EmbeddingStartService:
     return EmbeddingStartService(
-        make_embedding_unit_of_work_factory(
-            world.session_factory, chunk_source_factory=EmbeddableChunkRepository
-        ),
+        make_uow_factory(world),
         registry=world.registry,
         lifecycle=world.embedding,
         identity=default_model_identity(),
@@ -300,15 +304,92 @@ async def test_recovery_leaves_recent_unjobbed_and_failed_items_alone(
     await world.embedding.mark_failed(
         run_id=run_id, attempt_number=claim.attempt_number, error_code="x"
     )
+    other = await seed_realtime_completed_item()
+    other_run_id = await world.embedding.create_run(
+        ingestion_item_id=other.ingestion_item_id,
+        embedding_model_id=await world.registry.register(
+            identity=default_model_identity(model_revision="v0")
+        ),
+        configuration=embedding_run_configuration(),
+    )
     await publish_jobs(world)
     await seed_realtime_completed_item(chunk_count=0)
     await seed_realtime_completed_item()
     await publish_jobs(world, age_seconds=0)
+    await seed_realtime_completed_item()
 
     report = await make_recovery(world).recover()
 
     assert (report.started_missing, report.start_failures) == (0, 0)
-    assert world.dispatcher.dispatched == [run_id]
+    assert world.dispatcher.dispatched == [run_id, other_run_id]
+
+
+async def test_job_marked_failed_is_recovered(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+) -> None:
+    world = realtime_embedding_world
+    await seed_realtime_completed_item()
+    now = datetime.now(UTC)
+    async with world.session_factory() as session:
+        outbox = OutboxRepository(session)
+        for job in await outbox.claim_unpublished_batch(
+            limit=100, now=now, lease_expires_at=now + timedelta(minutes=1)
+        ):
+            await outbox.mark_failed(
+                job_id=job.id,
+                attempt_number=job.attempt_number,
+                failed_at=now - timedelta(seconds=31),
+                failure_code="unknown_job_type",
+            )
+        await session.commit()
+
+    report = await make_recovery(world).recover()
+
+    assert report.started_missing == 1
+    assert len(world.dispatcher.dispatched) == 1
+
+
+async def test_recovery_racing_a_start_message_ends_with_one_run(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+) -> None:
+    world = realtime_embedding_world
+    seeded = await seed_realtime_completed_item()
+    await publish_jobs(world)
+    await world.registry.register(identity=default_model_identity())
+
+    await asyncio.gather(
+        make_recovery(world).recover(),
+        make_start_service(world).start_for_item(
+            ingestion_item_id=seeded.ingestion_item_id
+        ),
+        return_exceptions=True,
+    )
+
+    assert len(world.dispatcher.dispatched) == 1
+
+
+async def test_missing_items_are_limited_and_oldest_first(
+    realtime_embedding_world: EmbeddingWorld,
+    seed_realtime_completed_item: SeedItem,
+) -> None:
+    world = realtime_embedding_world
+    newer = await seed_realtime_completed_item()
+    await publish_jobs(world, age_seconds=40)
+    older = await seed_realtime_completed_item()
+    await publish_jobs(world, age_seconds=90)
+
+    async with make_uow_factory(world)() as uow:
+        item_ids = [
+            await uow.runs.find_items_without_run(published_before=world.clock(), limit=limit)
+            for limit in (1, 10)
+        ]
+
+    assert item_ids == [
+        (older.ingestion_item_id,),
+        (older.ingestion_item_id, newer.ingestion_item_id),
+    ]
 
 
 async def test_one_failing_item_does_not_block_the_next(
@@ -337,12 +418,9 @@ async def test_one_failing_item_does_not_block_the_next(
 
 
 async def wait_for_run(world: EmbeddingWorld, item_id: UUID, model_id: UUID) -> UUID:
-    uow_factory = make_embedding_unit_of_work_factory(
-        world.session_factory, chunk_source_factory=EmbeddableChunkRepository
-    )
     async with asyncio.timeout(30):
         while True:
-            async with uow_factory() as uow:
+            async with make_uow_factory(world)() as uow:
                 run = await uow.runs.find_latest_run(
                     ingestion_item_id=item_id, embedding_model_id=model_id
                 )

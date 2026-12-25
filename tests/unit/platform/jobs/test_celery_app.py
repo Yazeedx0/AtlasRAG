@@ -38,7 +38,7 @@ def test_celery_app_routes_stable_tasks_to_their_configured_queues() -> None:
     assert app.conf.beat_schedule["publish-outbox"] == {
         "task": PUBLISH_OUTBOX_TASK,
         "schedule": 5,
-        "options": {"expires": 5},
+        "options": {"expires": 60},
     }
     assert TASK_BY_JOB_TYPE[JobType.EMBED_INGESTION_ITEM.value] == START_EMBEDDING_TASK
     assert start_embedding.autoretry_for == (Exception,)

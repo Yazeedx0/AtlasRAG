@@ -147,7 +147,7 @@ class EmbeddingRunRepository:
         row = (await self._session.execute(statement)).one_or_none()
         return _to_run_state(row) if row is not None else None
 
-    async def find_items_missing_run(
+    async def find_items_without_run(
         self,
         *,
         published_before: datetime,
@@ -157,10 +157,10 @@ class EmbeddingRunRepository:
             select(JobOutbox.aggregate_id)
             .where(
                 JobOutbox.job_type == JobType.EMBED_INGESTION_ITEM.value,
-                JobOutbox.published_at <= published_before,
+                func.coalesce(JobOutbox.published_at, JobOutbox.failed_at) <= published_before,
                 ~exists().where(EmbeddingRun.ingestion_item_id == JobOutbox.aggregate_id),
             )
-            .order_by(JobOutbox.published_at)
+            .order_by(func.coalesce(JobOutbox.published_at, JobOutbox.failed_at))
             .limit(limit)
         )
         return tuple((await self._session.execute(statement)).scalars())
